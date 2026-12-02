@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SyncProof - offline sync conflicts, side by side</title>
+<meta name="description" content="Two devices edit the same record offline. SyncProof shows what whole-record last-write-wins, field-level merge and server-wins each keep, and which edits get lost.">
+<style>
+  :root { --bg:#0e1116; --panel:#161b22; --line:#262d38; --text:#e8ecf3; --muted:#98a2b3; --acc:#4c7dff; --hi:#ff6b6b; --med:#f5a524; --low:#6ea8fe; --ok:#3ddc97; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,"Segoe UI",Helvetica,Arial,sans-serif; line-height:1.5; }
+  .wrap { max-width:1120px; margin:0 auto; padding:28px 20px 60px; }
+  h1 { font-size:28px; margin:0 0 6px; letter-spacing:-0.01em; }
+  .sub { color:var(--muted); margin:0 0 22px; max-width:780px; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:18px; align-items:start; }
+  @media (max-width:900px) { .grid { grid-template-columns:1fr; } }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:18px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.07em; color:var(--muted); margin:0 0 10px; font-weight:500; }
+  label { display:block; font-size:12px; color:var(--muted); margin:12px 0 4px; text-transform:uppercase; letter-spacing:.06em; }
+  label:first-of-type { margin-top:0; }
+  textarea { width:100%; min-height:210px; background:#0b0e13; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:12px; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; resize:vertical; white-space:pre; }
+  .btns { display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; }
+  button { background:var(--acc); color:#fff; border:0; border-radius:8px; padding:9px 14px; font:inherit; font-size:14px; cursor:pointer; }
+  button.ghost { background:transparent; border:1px solid var(--line); color:var(--text); }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:10px; margin-bottom:12px; }
+  .stat { background:#0b0e13; border:1px solid var(--line); border-radius:8px; padding:10px; }
+  .stat b { display:block; font-size:19px; font-weight:600; }
+  .stat span { color:var(--muted); font-size:12px; }
+  .item { border:1px solid var(--line); border-left:3px solid var(--line); border-radius:8px; padding:9px 12px; margin-bottom:8px; font-size:14px; }
+  .item.high { border-left-color:var(--hi); } .item.medium { border-left-color:var(--med); } .item.low { border-left-color:var(--low); } .item.ok { border-left-color:var(--ok); }
+  .item .t { font-weight:600; } .item .d { color:var(--muted); font-size:13px; margin-top:2px; white-space:pre-wrap; }
+  table { width:100%; border-collapse:collapse; font-size:13px; margin-bottom:12px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; font-size:12px; }
+  pre { background:#0b0e13; border:1px solid var(--line); border-radius:8px; padding:12px; font:12.5px/1.55 ui-monospace,Menlo,Consolas,monospace; overflow:auto; margin:0 0 10px; white-space:pre-wrap; max-height:340px; }
+  .err { color:#ff8a8a; font-size:13px; margin-top:8px; min-height:18px; }
+  .note { color:var(--muted); font-size:12.5px; margin:10px 0 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>SyncProof</h1>
+  <p class="sub">Offline-first mobile apps have to decide what happens when two phones edit the same record before they sync. SyncProof takes a base record and each device&#x27;s offline edits, then shows the final record under three strategies and counts the edits each one silently throws away. Runs in your browser.</p>
+  <div class="grid">
+    <div class="panel">
+      <h2>Input</h2>
+      <div id="inputs"></div>
+      <div class="err" id="err"></div>
+      <div class="btns"><button id="b-run">Compare strategies</button><button id="b-sample" class="ghost">Load sample</button><button id="b-clear" class="ghost">Clear</button><button id="b-copy" class="ghost">Copy result</button></div>
+      <p class="note">Timestamps are device clocks in milliseconds. Real apps often need hybrid logical clocks because device clocks drift.</p>
+    </div>
+    <div class="panel"><h2>Result</h2><div id="out"></div></div>
+  </div>
+</div>
+<script>
+// CORE START
+function allEdits(d) { var out = []; Object.keys(d.devices).forEach(function (n) { d.devices[n].edits.forEach(function (e) { out.push({ device: n, field: e.field, value: e.value, ts: e.ts }); }); }); return out; }
+function latestPerField(edits) { var by = {}; edits.forEach(function (e) { if (!by[e.field] || e.ts > by[e.field].ts) by[e.field] = e; }); return by; }
+function lastWriteWins(d) {
+  var rec = JSON.parse(JSON.stringify(d.base)), best = null;
+  Object.keys(d.devices).forEach(function (n) { var es = d.devices[n].edits; if (!es.length) return; var t = Math.max.apply(null, es.map(function (e) { return e.ts; })); if (!best || t > best.t) best = { n: n, t: t }; });
+  if (best) d.devices[best.n].edits.forEach(function (e) { rec[e.field] = e.value; });
+  return rec;
+}
+function fieldMerge(d) {
+  var rec = JSON.parse(JSON.stringify(d.base)), by = latestPerField(allEdits(d));
+  Object.keys(by).forEach(function (f) { rec[f] = by[f].value; });
+  return rec;
+}
+function serverWins(d) {
+  var rec = JSON.parse(JSON.stringify(d.base)), srv = d.server || Object.keys(d.devices)[0];
+  d.devices[srv].edits.forEach(function (e) { rec[e.field] = e.value; });
+  return rec;
+}
+function lostEdits(d, rec) {
+  var edits = allEdits(d), by = latestPerField(edits), lost = [];
+  edits.forEach(function (e) {
+    var sameField = edits.filter(function (x) { return x.field === e.field; });
+    var wasFinalIntent = by[e.field] === e;
+    if (wasFinalIntent && rec[e.field] !== e.value) lost.push(e);
+  });
+  return lost;
+}
+function compare(d) {
+  return [['Whole-record last write wins', lastWriteWins(d)], ['Field-level merge', fieldMerge(d)], ['Server wins', serverWins(d)]].map(function (x) { return { name: x[0], record: x[1], lost: lostEdits(d, x[1]) }; });
+}
+function run(inputs) {
+  var d; try { d = JSON.parse(inputs[0]); } catch (e) { return { error: 'Input must be valid JSON: ' + e.message }; }
+  if (!d.base || !d.devices || Object.keys(d.devices).length < 2) return { error: 'Need "base" and at least two devices.' };
+  var res = compare(d), fields = Object.keys(d.base);
+  return {
+    stats: res.map(function (r) { return [r.name, r.lost.length + ' lost']; }),
+    table: { head: ['Field', 'Base'].concat(res.map(function (r) { return r.name; })), rows: fields.map(function (f) { return [f, String(d.base[f])].concat(res.map(function (r) { return String(r.record[f]); })); }) },
+    items: res.map(function (r) { return { sev: r.lost.length ? 'high' : 'ok', title: r.name + ': ' + (r.lost.length ? r.lost.length + ' edit(s) lost' : 'nothing lost'), text: r.lost.map(function (e) { return e.device + ' set ' + e.field + ' to "' + e.value + '"'; }).join('\n') }; })
+  };
+}
+var SAMPLE_INPUTS = [JSON.stringify({ base: { title: 'Site visit', done: false, notes: 'Bring ladder' }, server: 'phoneA', devices: { phoneA: { edits: [{ field: 'title', value: 'Site visit, Pune', ts: 1000 }, { field: 'done', value: true, ts: 1400 }] }, phoneB: { edits: [{ field: 'notes', value: 'Bring ladder and keys', ts: 1100 }, { field: 'title', value: 'Pune site visit', ts: 1200 }] } } }, null, 1)];
+
+// CORE END
+
+var LABELS = ["Base record and offline edits (JSON)"];
+function el(id) { return document.getElementById(id); }
+var lastText = '';
+
+function readInputs() { return LABELS.map(function (_, i) { return el('in' + i).value; }); }
+
+function render() {
+  var out = el('out'); out.innerHTML = ''; el('err').textContent = '';
+  var ins = readInputs();
+  if (!ins.some(function (s) { return s.trim(); })) { out.textContent = 'Paste input or load the sample.'; lastText = ''; return; }
+  var r;
+  try { r = run(ins); } catch (e) { el('err').textContent = 'Could not read the input: ' + e.message; return; }
+  if (r.error) { el('err').textContent = r.error; return; }
+  var parts = [];
+  if (r.stats && r.stats.length) {
+    var s = document.createElement('div'); s.className = 'stats';
+    r.stats.forEach(function (x) { var d = document.createElement('div'); d.className = 'stat'; var b = document.createElement('b'); b.textContent = x[1]; var l = document.createElement('span'); l.textContent = x[0]; d.appendChild(b); d.appendChild(l); s.appendChild(d); parts.push(x[0] + ': ' + x[1]); });
+    out.appendChild(s);
+  }
+  if (r.table) {
+    var t = document.createElement('table'), h = document.createElement('tr');
+    r.table.head.forEach(function (x) { var th = document.createElement('th'); th.textContent = x; h.appendChild(th); });
+    t.appendChild(h);
+    r.table.rows.forEach(function (row) { var tr = document.createElement('tr'); row.forEach(function (c) { var td = document.createElement('td'); td.textContent = c; tr.appendChild(td); }); t.appendChild(tr); });
+    out.appendChild(t);
+  }
+  (r.items || []).forEach(function (it) {
+    var d = document.createElement('div'); d.className = 'item ' + (it.sev || ''); var a = document.createElement('div'); a.className = 't'; a.textContent = it.title; d.appendChild(a);
+    if (it.text) { var b = document.createElement('div'); b.className = 'd'; b.textContent = it.text; d.appendChild(b); }
+    out.appendChild(d); parts.push((it.title || '') + (it.text ? ': ' + it.text : ''));
+  });
+  if (r.pre) { var p = document.createElement('pre'); p.textContent = r.pre; out.appendChild(p); parts.push(r.pre); }
+  lastText = parts.join('\n');
+}
+
+(function init() {
+  var box = el('inputs');
+  LABELS.forEach(function (l, i) {
+    var lab = document.createElement('label'); lab.setAttribute('for', 'in' + i); lab.textContent = l;
+    var ta = document.createElement('textarea'); ta.id = 'in' + i; ta.spellcheck = false; ta.value = SAMPLE_INPUTS[i] || '';
+    ta.addEventListener('input', render);
+    box.appendChild(lab); box.appendChild(ta);
+  });
+  el('b-run').addEventListener('click', render);
+  el('b-sample').addEventListener('click', function () { LABELS.forEach(function (_, i) { el('in' + i).value = SAMPLE_INPUTS[i] || ''; }); render(); });
+  el('b-clear').addEventListener('click', function () { LABELS.forEach(function (_, i) { el('in' + i).value = ''; }); render(); });
+  el('b-copy').addEventListener('click', function () { if (lastText && navigator.clipboard) navigator.clipboard.writeText(lastText); });
+  render();
+})();
+</script>
+</body>
+</html>
